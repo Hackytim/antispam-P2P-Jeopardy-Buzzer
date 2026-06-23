@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Host Console - P2P Buzzer</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+</head>
+<body>
+    <div class="container" style="max-width: 600px;">
+        <h1>Host Dashboard</h1>
+        <div id="room-display">Generating Room Code...</div>
+        
+        <div class="traffic-light">
+            <div id="light-red" class="light red"></div>
+            <div id="light-yellow" class="light yellow"></div>
+            <div id="light-green" class="light green"></div>
+        </div>
+
+        <button id="start-btn" disabled>Get Ready</button>
+        <button id="reset-btn" style="background:#3f3f46; margin-top:10px;">Reset Round</button>
+
+        <div class="list-container">
+            <div class="list-title">Leaderboard / Live Buzzes</div>
+            <ul id="leaderboard"></ul>
+        </div>
+
+        <div class="list-container">
+            <div class="list-title">Connected Players (<span id="player-count">0</span>)</div>
+            <ul id="player-list"></ul>
+        </div>
+    </div>
+
+    <script>
+        // Generate a simple 5-character string for easy entry
+        const roomId = Math.random().toString(36).substring(2, 7).toUpperCase();
+        document.getElementById('room-display').innerHTML = `Room Code: <span class="room-badge">${roomId}</span>`;
+
+        const peer = new Peer(roomId);
+        let connections = [];
+        let playerNames = {}; // maps peerId -> name
+        let roundState = 'idle'; // idle, red, yellow, green
+        let greenTimestamp = 0;
+        let buzzes = []; // Array of {name, time, disqualified}
+
+        peer.on('open', (id) => {
+            document.getElementById('start-btn').disabled = false;
+        });
+
+        peer.on('connection', (conn) => {
+            conn.on('data', (data) => {
+                handleIncomingData(conn, data);
+            });
+            conn.on('close', () => {
+                connections = connections.filter(c => c.peer !== conn.peer);
+                delete playerNames[conn.peer];
+                updatePlayerList();
+            });
+        });
+
+        function handleIncomingData(conn, data) {
+            if (data.type === 'JOIN') {
+                playerNames[conn.peer] = data.name;
+                connections.push(conn);
+                updatePlayerList();
+                // Send current room status immediately back to player
+                conn.send({ type: 'STATE_CHANGE', state: roundState });
+            }
+
+            if (data.type === 'BUZZ') {
+                if (roundState === 'red' || roundState === 'yellow') {
+                    // Lockout Penalty Tracked
+                    if (!buzzes.some(b => b.name === playerNames[conn.peer])) {
+                        buzzes.push({ name: playerNames[conn.peer], time: null, disqualified: true });
+                        renderLeaderboard();
+                    }
+                } else if (roundState === 'green') {
+                    // Valid Buzz Tracked
+                    if (!buzzes.some(b => b.name === playerNames[conn.peer])) {
+                        const reactTime = data.timestamp - greenTimestamp;
+                        buzzes.push({ name: playerNames[conn.peer], time: reactTime, disqualified: false });
+                        renderLeaderboard();
+                    }
+                }
+            }
+        }
+
+        function broadcast(msg) {
+            connections.forEach(conn => conn.send(msg));
+        }
+
+        function updatePlayerList() {
+            const list = document.getElementById('player-list');
+            list.innerHTML = '';
+            const names = Object.values(playerNames);
+            document.getElementById('player-count').innerText = names.length;
+            names.forEach(name => {
+                const li = document.createElement('li');
+                li.innerText = name;
+                list.appendChild(li);
+            });
+        }
+
+        // Traffic Light Control Loop
+		document.getElementById('start-btn').addEventListener('click', (e) => {
+			// Disable the button immediately so it can't be spammed
+			e.target.disabled = true; 
+			
+			buzzes = [];
+			renderLeaderboard();
+			setLightState('red');
+
+			const randomYellowDelay = Math.floor(Math.random() * 1000) + 500; // 500ms to 1500ms
+
+			setTimeout(() => {
+				setLightState('yellow');
+				
+				setTimeout(() => {
+					setLightState('green');
+					greenTimestamp = Date.now();
+					broadcast({ type: 'GREEN_SIGNAL', timestamp: greenTimestamp });
+				}, randomYellowDelay);
+
+			}, 2000); 
+		});
+
+		document.getElementById('reset-btn').addEventListener('click', () => {
+			setLightState('idle');
+			buzzes = [];
+			renderLeaderboard();
+		});
+
+		function setLightState(state) {
+			roundState = state;
+			document.getElementById('light-red').classList.toggle('active', state === 'red');
+			document.getElementById('light-yellow').classList.toggle('active', state === 'yellow');
+			document.getElementById('light-green').classList.toggle('active', state === 'green');
+			
+			// Re-enable the Get Ready button only when the round is completely reset/idle
+			if (state === 'idle') {
+				document.getElementById('start-btn').disabled = false;
+			}
+			
+			broadcast({ type: 'STATE_CHANGE', state: state });
+		}
+
+		function renderLeaderboard() {
+			const list = document.getElementById('leaderboard');
+			list.innerHTML = '';
+			
+			let sorted = [...buzzes].sort((a, b) => {
+				if (a.disqualified && !b.disqualified) return 1;
+				if (!a.disqualified && b.disqualified) return -1;
+				return a.time - b.time;
+			});
+
+			sorted.forEach((entry, idx) => {
+				const li = document.createElement('li');
+				if (entry.disqualified) {
+					li.innerHTML = `<span>${entry.name}</span><span class="status-dq">DISQUALIFIED (Early Spammer)</span>`;
+				} else {
+					let rankText = idx === 0 ? "1st" : idx === 1 ? "2nd" : idx === 2 ? "3rd" : `${idx + 1}th`;
+					li.innerHTML = `<span><strong>${rankText}</strong> - ${entry.name}</span><span class="status-ok">+${entry.time}ms</span>`;
+				}
+				list.appendChild(li);
+			});
+
+			// ADD THIS LINE: Broadcast the sorted leaderboard data to all players
+			broadcast({ type: 'LEADERBOARD_UPDATE', data: sorted });
+		}
+    </script>
+</body>
+</html>

@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Player Unit - P2P Buzzer</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+</head>
+<body>
+    <div class="container">
+        <div id="setup-view">
+            <h1>Join Game</h1>
+            <input type="text" id="username-input" placeholder="Enter Your Name" maxlength="15">
+            <input type="text" id="room-input" placeholder="Enter 5-Char Room Code" style="text-transform: uppercase;">
+            <button id="join-btn" style="margin-top: 20px;">Connect to Host</button>
+            <p id="error-msg" style="color: var(--danger-color); margin-top: 15px; font-weight: bold; display: none;"></p>
+        </div>
+
+        <div id="game-view" style="display: none;">
+            <h1 id="player-display">Player Panel</h1>
+            <div class="traffic-light">
+                <div id="light-red" class="light red"></div>
+                <div id="light-yellow" class="light yellow"></div>
+                <div id="light-green" class="light green"></div>
+            </div>
+
+            <button id="buzzer" class="buzzer-btn">BUZZ</button>
+            <h2 id="status-text" style="margin-top: 20px;">Waiting for host to start...</h2>
+
+            <div class="list-container" style="margin-top: 30px;">
+                <div class="list-title">Leaderboard / Live Buzzes</div>
+                <ul id="leaderboard"></ul>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let peer = null;
+        let conn = null;
+        let currentSystemState = 'idle';
+        let isDisqualified = false;
+        let hostGreenTime = 0;
+        let localGreenReceivedTime = 0;
+
+        document.getElementById('join-btn').addEventListener('click', () => {
+            const name = document.getElementById('username-input').value.trim();
+            const roomCode = document.getElementById('room-input').value.trim().toUpperCase();
+            const errorElement = document.getElementById('error-msg');
+
+            if (!name || !roomCode) {
+                errorElement.innerText = "Please complete all registration steps.";
+                errorElement.style.display = "block";
+                return;
+            }
+
+            errorElement.style.display = "none";
+            peer = new Peer();
+            
+            peer.on('open', () => {
+                conn = peer.connect(roomCode);
+                
+                conn.on('open', () => {
+                    conn.send({ type: 'JOIN', name: name });
+                    document.getElementById('player-display').innerText = `Player: ${name}`;
+                    document.getElementById('setup-view').style.display = 'none';
+                    document.getElementById('game-view').style.display = 'block';
+                });
+
+                conn.on('data', (data) => {
+                    handleHostEvent(data);
+                });
+
+                conn.on('close', () => {
+                    alert("Host disconnected.");
+                    location.reload();
+                });
+            });
+
+            peer.on('error', (err) => {
+                errorElement.innerText = "Could not locate room. Verify code.";
+                errorElement.style.display = "block";
+            });
+        });
+
+        function handleHostEvent(data) {
+            if (data.type === 'STATE_CHANGE') {
+                currentSystemState = data.state;
+                updateLights(data.state);
+
+                if (data.state === 'idle') {
+                    isDisqualified = false;
+                    document.getElementById('buzzer').disabled = false;
+                    document.getElementById('status-text').innerText = "Ready for next round.";
+                    document.getElementById('status-text').style.color = "var(--text-color)";
+                    document.getElementById('leaderboard').innerHTML = ''; // Clear local list for new round
+                }
+                if (data.state === 'red') {
+                    isDisqualified = false;
+                    document.getElementById('buzzer').disabled = false;
+                    document.getElementById('status-text').innerText = "Do not buzz yet!";
+                    document.getElementById('status-text').style.color = "var(--danger-color)";
+                }
+            }
+
+            if (data.type === 'GREEN_SIGNAL') {
+                currentSystemState = 'green';
+                updateLights('green');
+                hostGreenTime = data.timestamp;
+                localGreenReceivedTime = Date.now();
+                if(!isDisqualified) {
+                    document.getElementById('status-text').innerText = "BUZZ NOW!";
+                    document.getElementById('status-text').style.color = "var(--success-color)";
+                }
+            }
+
+            // Handle incoming live leaderboard updates from the host
+            if (data.type === 'LEADERBOARD_UPDATE') {
+                renderPlayerLeaderboard(data.data);
+            }
+        }
+
+        function updateLights(state) {
+            document.getElementById('light-red').classList.toggle('active', state === 'red');
+            document.getElementById('light-yellow').classList.toggle('active', state === 'yellow');
+            document.getElementById('light-green').classList.toggle('active', state === 'green');
+        }
+
+        function renderPlayerLeaderboard(sortedBuzzes) {
+            const list = document.getElementById('leaderboard');
+            list.innerHTML = '';
+
+            sortedBuzzes.forEach((entry, idx) => {
+                const li = document.createElement('li');
+                if (entry.disqualified) {
+                    li.innerHTML = `<span>${entry.name}</span><span class="status-dq">DISQUALIFIED</span>`;
+                } else {
+                    let rankText = idx === 0 ? "1st" : idx === 1 ? "2nd" : idx === 2 ? "3rd" : `${idx + 1}th`;
+                    li.innerHTML = `<span><strong>${rankText}</strong> - ${entry.name}</span><span class="status-ok">+${entry.time}ms</span>`;
+                }
+                list.appendChild(li);
+            });
+        }
+
+        document.getElementById('buzzer').addEventListener('click', () => {
+            if (isDisqualified) return;
+
+            if (currentSystemState === 'red' || currentSystemState === 'yellow') {
+                isDisqualified = true;
+                document.getElementById('buzzer').disabled = true;
+                document.getElementById('status-text').innerText = "Disqualified! (Early Hit)";
+                document.getElementById('status-text').style.color = "var(--danger-color)";
+                conn.send({ type: 'BUZZ' });
+            } else if (currentSystemState === 'green') {
+                const clickDelay = Date.now() - localGreenReceivedTime;
+                const evaluatedTimestamp = hostGreenTime + clickDelay;
+                
+                document.getElementById('buzzer').disabled = true;
+                document.getElementById('status-text').innerText = "Buzzed! Checking leaderboard...";
+                document.getElementById('status-text').style.color = "var(--accent-color)";
+                
+                conn.send({ type: 'BUZZ', timestamp: evaluatedTimestamp });
+            }
+        });
+    </script>
+</body>
+</html>
